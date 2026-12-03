@@ -1,0 +1,852 @@
+---
+title: "CPTR-12 Mouse Brain DSP - Differential Expression Analysis"
+format:
+  html:
+    code-fold: true
+    embed-resources: true
+editor: visual
+params:
+  config.path: "../../../ON_NBF/input/parameters/parameters_CPTR12_Wang_ON_NBF.yaml"
+---
+
+## Set Up
+
+```{r Set up Contrasts}
+library(lme4)
+library(lmerTest)
+library(emmeans)
+library(readxl)
+library(GeomxTools)
+library(dplyr)
+
+# Load Parameters
+parameters <- yaml::read_yaml(params$config.path)
+
+# Load inputs
+q3.object <- readRDS(file.path(
+  parameters$paths$qc.folder,
+  paste0(parameters$paths$dataset.name, "_q3normalized_object.RDS")
+))
+
+de.output.folder <- file.path(parameters$paths$de.folder, "manual_workflow")
+overall.results.file <- file.path(de.output.folder, "tk_vs_wt_overall_results.csv")
+by.region.results.file <- file.path(de.output.folder, "tk_vs_wt_by_region_results.csv")
+
+meta <- pData(q3.object)
+q3 <- q3.object@assayData$q_norm
+
+regions <- unique(meta$region)
+
+meta <- meta[match(colnames(q3), rownames(meta)), ]
+
+stopifnot(identical(rownames(meta), colnames(q3)))
+
+# Check if q3 contains zero or negative values
+stopifnot(all(q3 > 0))
+
+meta$mouse_id <- factor(meta$mouse_id)
+meta$class <- factor(meta$class, levels = c("wt", "tk"))
+meta$region <- factor(meta$region, levels = regions)
+
+# Check the design described in the question
+stopifnot(all(table(meta$class) == 25))
+stopifnot(all(table(meta$mouse_id) == 5))
+
+# Work on the log2 scale
+log_q3 <- log2(q3)
+
+# Ten cell means: each class in each region
+classes <- c("wt", "tk")
+cell_levels <- unlist(lapply(
+  regions,
+  function(r) paste(r, classes, sep = "_")
+))
+
+meta$cell <- factor(
+  paste(meta$region, meta$class, sep = "_"),
+  levels = cell_levels
+)
+
+design <- model.matrix(~ 0 + cell, data = meta)
+cell_coef <- paste0("mu_", make.names(cell_levels))
+colnames(design) <- cell_coef
+
+coef_for <- function(region, class) {
+  paste0("mu_", make.names(paste(region, class, sep = "_")))
+}
+
+# Contrast matrix shared by the limma analysis
+regional_names <- paste0("tk_minus_wt_", make.names(regions))
+interaction_names <- paste0("interaction_", make.names(regions[-1]))
+
+C <- matrix(
+  0,
+  nrow = ncol(design),
+  ncol = 1 + length(regions) + length(regions) - 1,
+  dimnames = list(
+    colnames(design),
+    c("average_tk_minus_wt", regional_names, interaction_names)
+  )
+)
+
+# QUESTION 1: Equal-weighted average tk-wt difference across regions
+# This set each regions weight as 0.2 or -0.2, so that we are comparing the average of regions and not the sum
+for (r in regions) {
+  C[coef_for(r, "tk"), "average_tk_minus_wt"] <-  1 / length(regions)
+  C[coef_for(r, "wt"), "average_tk_minus_wt"] <- -1 / length(regions)
+}
+
+# QUESTION 3: tk-wt difference within each region
+for (r in regions) {
+  nm <- paste0("tk_minus_wt_", make.names(r))
+  C[coef_for(r, "tk"), nm] <-  1
+  C[coef_for(r, "wt"), nm] <- -1
+}
+
+# QUESTION 2: Test if regional tk-wt differences vary.
+# Each contrast compares a region's tk-wt difference with R1's.
+for (r in regions[-1]) {
+  nm <- paste0("interaction_", make.names(r))
+  regional_nm <- paste0("tk_minus_wt_", make.names(r))
+  reference_nm <- paste0("tk_minus_wt_", make.names(regions[1]))
+  C[, nm] <- C[, regional_nm] - C[, reference_nm]
+}
+```
+
+## LM per Gene
+
+The `log2FC` column is the model-estimated tk minus wt difference in log2 expression: positive values indicate higher expression in tk. Overall estimates weight regions equally; regional estimates compare tk with wt within each region.
+
+```{r}
+
+fit_one_gene <- function(i) {
+  d <- meta
+  d$expression <- as.numeric(log_q3[i, ])
+  
+  fit <- lmerTest::lmer(
+    expression ~ region * class + (1 | mouse_id),
+    data = d,
+    REML = TRUE
+  )
+  
+  gene <- rownames(log_q3)[i]
+  
+  # QUESTION 1: Is there an average tk-wt difference across regions?
+  overall <- emmeans::emmeans(fit, ~ class, weights = "equal")
+  overall <- as.data.frame(
+    emmeans::contrast(
+      overall,
+      method = list("tk - wt" = c(-1, 1))
+    )
+  )
+  overall$gene <- gene
+  
+  # QUESTION 3: Which regions show a tk-wt difference?
+  by_region <- emmeans::emmeans(fit, ~ class | region)
+  by_region <- as.data.frame(
+    emmeans::contrast(
+      by_region,
+      method = list("tk - wt" = c(-1, 1)),
+      adjust = "none"
+    )
+  )
+  by_region$gene <- gene
+  
+  # QUESTION 2: Does the tk-wt difference vary by region?
+  jt <- as.data.frame(emmeans::joint_tests(fit))
+  interaction <- jt[
+    grepl("region:class|class:region", jt[["model term"]]),
+    ,
+    drop = FALSE
+  ]
+  interaction$gene <- gene
+  
+  list(
+    overall = overall,
+    by_region = by_region,
+    interaction = interaction
+  )
+}
+
+# Set FALSE to refit; writing the results also requires overwrite.results.
+load_results <- TRUE
+if(load_results){
+  
+  lmer_overall <- as.data.frame(read.csv(overall.results.file))
+  
+  lmer_by_region <- as.data.frame(read.csv(by.region.results.file))
+  
+  #lmer_interaction <- as.data.frame(read.csv(file.path(de.output.folder, "tk_vs_wt_interaction_results.csv")))
+  
+  
+} else {
+  
+  lmer_results <- lapply(seq_len(nrow(log_q3)), fit_one_gene)
+  
+  lmer_overall <- do.call(rbind, lapply(lmer_results, `[[`, "overall"))
+  lmer_by_region <- do.call(rbind, lapply(lmer_results, `[[`, "by_region"))
+  
+  # Skip interacton test, all sig genes from this test show up in the per region comparison
+  #lmer_interaction <- do.call(
+  #  rbind, lapply(lmer_results, `[[`, "interaction")
+  #)
+  
+  # Multiple-testing correction across genes for the overall and interaction tests
+  lmer_overall$FDR <- p.adjust(lmer_overall$p.value, method = "BH")
+  #lmer_interaction$FDR <- p.adjust(lmer_interaction$p.value, method = "BH")
+  
+  # One correction family containing all gene-by-region tk-wt tests
+  lmer_by_region$FDR_all_gene_region_tests <-
+    p.adjust(lmer_by_region$p.value, method = "BH")
+  
+}
+
+lmer_overall$log2FC <- lmer_overall$estimate
+lmer_by_region$log2FC <- lmer_by_region$estimate
+
+# Use one correction family per region, including when loading cached results.
+lmer_by_region <- lmer_by_region |>
+  dplyr::group_by(region) |>
+  dplyr::mutate(FDR_within_region = p.adjust(p.value, method = "BH")) |>
+  dplyr::ungroup()
+
+  
+# Export the results
+if(!load_results && parameters$de$common$overwrite.results){
+
+  if (!dir.exists(de.output.folder) &&
+      !dir.create(de.output.folder, recursive = TRUE, showWarnings = FALSE)) {
+    stop("Unable to create DE results folder: ", de.output.folder)
+  }
+  
+  write.csv(file = overall.results.file, 
+            lmer_overall)
+  
+  #write.csv(file = file.path(de.output.folder, "tk_vs_wt_interaction_results.csv"), 
+  #          lmer_interaction)
+  
+  write.csv(file = by.region.results.file, 
+            lmer_by_region)
+  
+}
+  
+```
+
+## Volcano Plot Functions
+
+Volcano plots use the model contrasts from log2 Q3-normalized counts directly, without taking another logarithm. Overall plots use BH FDR across genes; regional plots use BH FDR within each region. Zero adjusted p-values are clamped only for plotting so that the y-axis remains finite.
+
+```{r}
+
+library(ggplot2)
+library(ggrepel)
+
+prepare_volcano_results <- function(lmm.results, padj.column, remove.genes,
+                                    remove.controls = FALSE) {
+  required <- c("gene", "log2FC", padj.column)
+  if (!all(required %in% names(lmm.results))) {
+    stop("Volcano results must contain: ", paste(required, collapse = ", "))
+  }
+  if (!is.null(remove.genes)) {
+    lmm.results <- lmm.results[
+      !lmm.results$gene %in% remove.genes, , drop = FALSE
+    ]
+  }
+  if (remove.controls) {
+    lmm.results <- lmm.results[
+      !grepl("^(NEG_|POS_)", lmm.results$gene), , drop = FALSE
+    ]
+  }
+  if (nrow(lmm.results) == 0) {
+    stop("No genes remain for the volcano plot.")
+  }
+  if (!is.numeric(lmm.results$log2FC) ||
+      !is.numeric(lmm.results[[padj.column]]) ||
+      any(!is.finite(lmm.results$log2FC)) ||
+      any(!is.finite(lmm.results[[padj.column]])) ||
+      any(lmm.results[[padj.column]] < 0 | lmm.results[[padj.column]] > 1)) {
+    stop("Volcano plots require finite log2FC and adjusted p-values in [0, 1].")
+  }
+  lmm.results$logfc <- lmm.results$log2FC
+  lmm.results$padj <- lmm.results[[padj.column]]
+  lmm.results$neglog10_padj <- -log10(pmax(lmm.results$padj, .Machine$double.xmin))
+  lmm.results
+}
+
+improved_make_volcano <- function(lmm.results, 
+                         title, 
+                         title.size = 16,
+                         legend.title, 
+                         fc.limit = 1, 
+                         padj.limit = 0.05,
+                         custom.gene.labels = NULL, 
+                         remove.controls = FALSE, 
+                         remove.genes = NULL, 
+                         remove.all.gene.labels = FALSE,
+                         legend.coordinates = c(.99, .01), 
+                         x.lab = "Log2 Fold Change", 
+                         y.lab = "-Log10 adjusted p-value", 
+                         dotted.line.color = "gray", 
+                         alpha = 1, 
+                         nonDE.color = "gray", 
+                         upDE.color = "violetred4", 
+                         downDE.color = "steelblue4", 
+                         label.size = NULL, 
+                         label.color = "custom", 
+                         axis.tick.label.size = 8, 
+                         legend.text.size = 8, 
+                         axis.title.size = 8,
+                         padj.column = "FDR"){ 
+  
+  # Ensure that titles are characters
+  legend.title <- as.character(legend.title)
+  
+  lmm.results <- prepare_volcano_results(
+    lmm.results, padj.column, remove.genes, remove.controls
+  )
+  
+  
+  
+  # Create a column for direction of DEGs
+  lmm.results$de_direction <- "NONE"
+  lmm.results$de_direction[lmm.results$padj < padj.limit &
+                             lmm.results$logfc > fc.limit] <- "UP"
+  lmm.results$de_direction[lmm.results$padj < padj.limit &
+                             lmm.results$logfc < -fc.limit] <- "DOWN"
+  
+  # Count DEGs for legend labels
+  n_up <- sum(lmm.results$de_direction == "UP", na.rm = TRUE)
+  n_down <- sum(lmm.results$de_direction == "DOWN", na.rm = TRUE)
+  
+  contrast.level.labels <- c(
+    "UP" = paste0("UP (n = ", n_up, ")"),
+    "NONE" = "NONE", 
+    "DOWN" = paste0("DOWN (n = ", n_down, ")")
+  )
+  
+  # Create a label for DEGs
+  if(is.null(custom.gene.labels)){
+    
+    lmm.results$deglabel <- ifelse(lmm.results$de_direction == "NONE", 
+                                  NA, 
+                                  lmm.results$gene)
+    
+  } else {
+    
+    lmm.results$deglabel <- ifelse(lmm.results$gene %in% custom.gene.labels, 
+                                  lmm.results$gene, 
+                                  NA)
+    
+  }
+  
+  # Remove all gene labels, in the case of too many DEGs
+  if(remove.all.gene.labels){
+    
+    lmm.results$deglabel <- NA
+    
+  }
+  
+  
+  
+  # Compute the scale for the volcano x-axis
+  log2.scale <- max(1, ceiling(max(abs(lmm.results$logfc))), fc.limit)
+  
+  # Establish the color scheme for the volcano plot
+  if(is.null(custom.gene.labels)){
+    
+    contrast.level.colors <- c(downDE.color, nonDE.color, upDE.color)
+    names(contrast.level.colors) <- c("DOWN", "NONE", "UP")
+    
+    
+    
+    if(is.null(legend.coordinates)){ 
+      
+      volcano.plot <- ggplot(data = lmm.results, aes(x = logfc, 
+                                                    y = neglog10_padj, 
+                                                    col = de_direction, 
+                                                    label = deglabel)) +
+        geom_vline(xintercept = c(-fc.limit, fc.limit), col = dotted.line.color, linetype = 'dashed') +
+        geom_hline(yintercept = -log10(padj.limit), col = dotted.line.color, linetype = 'dashed') +
+        labs(x = x.lab,
+             y = y.lab, 
+             title = title) + 
+        geom_point(size = 2, alpha = alpha) +
+        scale_color_manual(
+          legend.title, 
+          values = contrast.level.colors, 
+          breaks = c("UP", "NONE", "DOWN"),
+          labels = contrast.level.labels[c("UP", "NONE", "DOWN")]
+        ) + 
+        geom_text_repel(max.overlaps = Inf, 
+                        show.legend = FALSE, 
+                        size = label.size, 
+                        color = "black") + 
+        xlim(-log2.scale-0.2, log2.scale+0.2) + 
+        theme_classic() + 
+        theme(panel.grid.major = element_line(color = "grey90", linewidth = 0.5),
+              plot.title = element_text(hjust = 0.5, 
+                                        face = "bold", 
+                                        size = title.size), 
+              axis.title = element_text(face = "bold", 
+                                        size = axis.title.size), 
+              axis.text = element_text(size = axis.tick.label.size), 
+              legend.position="inside", 
+              legend.position.inside = legend.coordinates, 
+              legend.justification = c(1, 0), 
+              legend.box.background = element_rect(
+                colour = "black", 
+                linewidth = 0.5,  
+                fill = "white"), 
+              legend.text = element_text(face = "bold", 
+                                         size = legend.text.size), 
+              legend.title = element_text(face = "bold", 
+                                          size = legend.text.size)) + 
+        scale_x_continuous(breaks = scales::breaks_pretty(n = 7),
+                           limits = c(-log2.scale, log2.scale))
+      
+    } else {
+      
+      
+      volcano.plot <- ggplot(data = lmm.results, aes(x = logfc, 
+                                                    y = neglog10_padj, 
+                                                    col = de_direction, 
+                                                    label = deglabel)) +
+        geom_vline(xintercept = c(-fc.limit, fc.limit), col = dotted.line.color, linetype = 'dashed') +
+        geom_hline(yintercept = -log10(padj.limit), col = dotted.line.color, linetype = 'dashed') +
+        labs(x = x.lab,
+             y = y.lab, 
+             title = title) + 
+        geom_point(size = 2, alpha = alpha) +
+        scale_color_manual(
+          legend.title, 
+          values = contrast.level.colors, 
+          breaks = c("UP", "NONE", "DOWN"),
+          labels = contrast.level.labels[c("UP", "NONE", "DOWN")]
+        ) + 
+        geom_text_repel(max.overlaps = Inf, 
+                        show.legend = FALSE, 
+                        size = label.size, 
+                        color = "black") + 
+        theme_classic() + 
+        theme(panel.grid.major = element_line(color = "grey90", linewidth = 0.5),
+              plot.title = element_text(hjust = 0.5, 
+                                        face = "bold", 
+                                        size = title.size), 
+              axis.title = element_text(face = "bold", 
+                                        size = axis.title.size), 
+              axis.text = element_text(size = axis.tick.label.size), 
+              legend.position="inside", 
+              legend.position.inside = legend.coordinates, 
+              legend.justification = c(1, 0), 
+              legend.box.background = element_rect(
+                colour = "black", 
+                linewidth = 0.5,  
+                fill = "white"), 
+              legend.text = element_text(face = "bold", 
+                                         size = legend.text.size), 
+              legend.title = element_text(face = "bold", 
+                                          size = legend.text.size)) + 
+        scale_x_continuous(breaks = scales::breaks_pretty(n = 7),
+                           limits = c(-log2.scale, log2.scale))
+      
+      
+    }
+    
+    
+    
+    
+    
+  } else {
+    
+    
+    # Label the custom genes depending on significance
+    lmm.results <- lmm.results |> 
+      dplyr::mutate(custom.label = ifelse(!is.na(deglabel) & de_direction == "NONE", 
+                                   "BLACK", 
+                                   ifelse(!is.na(deglabel) & de_direction != "NONE", 
+                                          de_direction, 
+                                          "NONE")))
+    
+    contrast.level.colors <- c(downDE.color, nonDE.color, upDE.color, "black")
+    names(contrast.level.colors) <- c("DOWN", "NONE", "UP", "BLACK")
+    
+    #lmm.results.labeled <- lmm.results %>%
+    #  filter(custom.label != "NONE")
+    
+    lmm.results.labeled <- lmm.results |> 
+      dplyr::filter(de_direction != "NONE")
+    
+    lmm.results.labeled <- lmm.results.labeled |> 
+      dplyr::mutate(custom.label = ifelse(is.na(deglabel), # condition
+                                   de_direction, # if true
+                                   custom.label))
+    
+    #lmm.results.unlabeled <- lmm.results %>% 
+    #  filter(custom.label == "NONE")
+    
+    lmm.results.unlabeled <- lmm.results |> 
+      dplyr::filter(de_direction == "NONE")
+    
+    
+    volcano.plot <- ggplot() + 
+      geom_point(data = lmm.results.unlabeled, aes(x = logfc, 
+                                                  y = neglog10_padj, 
+                                                  col = custom.label, 
+                                                  alpha = 0.5)) + 
+      geom_point(data = lmm.results.labeled, aes(x = logfc, 
+                                                y = neglog10_padj, 
+                                                col = custom.label, 
+                                                alpha = 1)) +
+      geom_vline(xintercept = c(-fc.limit, fc.limit), col = "gray", linetype = 'dashed') +
+      geom_hline(yintercept = -log10(padj.limit), col = "gray", linetype = 'dashed') +
+      labs(x = "log2 Fold Change",
+           y = "-log10 adjusted p-value", 
+           title = title) + 
+      geom_point(size = 2) +
+      scale_color_manual(
+        legend.title, 
+        values = contrast.level.colors, 
+        breaks = c("UP", "DOWN"),
+        labels = contrast.level.labels[c("UP", "DOWN")]
+      ) + 
+      geom_text_repel(data = lmm.results.labeled,
+                      aes(x = logfc, 
+                          y = neglog10_padj, 
+                          label = deglabel), 
+                      size = label.size,
+                      color = "black", 
+                      max.overlaps = Inf, 
+                      show.legend = FALSE) + 
+      scale_alpha_identity(guide = "none") + 
+      theme_classic() + 
+      theme(plot.title = element_text(hjust = 0.5, 
+                                      face = "bold", 
+                                      size = title.size), 
+            axis.title = element_text(face = "bold", 
+                                      size = axis.title.size), 
+            axis.text = element_text(size = axis.tick.label.size), 
+            legend.position="inside", 
+            legend.position.inside = legend.coordinates, 
+            legend.justification = c(1, 0), 
+            legend.box.background = element_rect(
+              colour = "black", 
+              linewidth = 0.5,  
+              fill = "white"), 
+            legend.text = element_text(face = "bold", 
+                                       size = legend.text.size), 
+            legend.title = element_text(face = "bold", 
+                                        size = legend.text.size)) + 
+      scale_x_continuous(breaks = scales::breaks_pretty(n = 7),
+                         limits = c(-log2.scale, log2.scale))
+    
+  }
+  
+  
+  return(volcano.plot)
+  
+} 
+
+improved_make_volcano_interactive <- function(lmm.results,
+                                              title,
+                                              title.size = 16,
+                                              legend.title,
+                                              fc.limit = 1,
+                                              padj.limit = 0.05,
+                                              remove.genes = NULL,
+                                              x.lab = "Log2 Fold Change",
+                                              y.lab = "-Log10 adjusted p-value",
+                                              dotted.line.color = "gray",
+                                              alpha = 1,
+                                              nonDE.color = "gray",
+                                              upDE.color = "violetred4",
+                                              downDE.color = "steelblue4",
+                                              axis.tick.label.size = 8,
+                                              legend.text.size = 8,
+                                              axis.title.size = 8,
+                                              padj.column = "FDR") {
+  lmm.results <- prepare_volcano_results(
+    lmm.results, padj.column, remove.genes
+  )
+
+  lmm.results$de_direction <- "NONE"
+  lmm.results$de_direction[
+    lmm.results$padj < padj.limit & lmm.results$logfc > fc.limit
+  ] <- "UP"
+  lmm.results$de_direction[
+    lmm.results$padj < padj.limit & lmm.results$logfc < -fc.limit
+  ] <- "DOWN"
+
+  n_up <- sum(lmm.results$de_direction == "UP", na.rm = TRUE)
+  n_down <- sum(lmm.results$de_direction == "DOWN", na.rm = TRUE)
+  direction.labels <- c(
+    "UP" = paste0("UP (n = ", n_up, ")"),
+    "NONE" = "NONE",
+    "DOWN" = paste0("DOWN (n = ", n_down, ")")
+  )
+  direction.colors <- c(
+    "DOWN" = downDE.color,
+    "NONE" = nonDE.color,
+    "UP" = upDE.color
+  )
+  log2.scale <- max(1, ceiling(max(abs(lmm.results$logfc))), fc.limit)
+  lmm.results$hover <- paste0(
+    "Gene: ", htmltools::htmlEscape(lmm.results$gene),
+    "<br>log2FC (tk - wt): ", signif(lmm.results$log2FC, 4),
+    "<br>", padj.column, ": ", signif(lmm.results$padj, 4),
+    "<br>Direction: ", lmm.results$de_direction
+  )
+
+  ggplot2::ggplot(
+    lmm.results,
+    ggplot2::aes(
+      x = logfc,
+      y = neglog10_padj,
+      color = de_direction,
+      text = hover
+    )
+  ) +
+    ggplot2::geom_vline(
+      xintercept = c(-fc.limit, fc.limit),
+      color = dotted.line.color,
+      linetype = "dashed"
+    ) +
+    ggplot2::geom_hline(
+      yintercept = -log10(padj.limit),
+      color = dotted.line.color,
+      linetype = "dashed"
+    ) +
+    ggplot2::geom_point(size = 2, alpha = alpha) +
+    ggplot2::scale_color_manual(
+      legend.title,
+      values = direction.colors,
+      breaks = c("UP", "NONE", "DOWN"),
+      labels = direction.labels[c("UP", "NONE", "DOWN")]
+    ) +
+    ggplot2::scale_x_continuous(
+      breaks = scales::breaks_pretty(n = 7),
+      limits = c(-log2.scale, log2.scale)
+    ) +
+    ggplot2::labs(
+      x = x.lab,
+      y = y.lab,
+      title = title
+    ) +
+    ggplot2::theme_classic() +
+    ggplot2::theme(
+      panel.grid.major = ggplot2::element_line(
+        color = "grey90",
+        linewidth = 0.5
+      ),
+      plot.title = ggplot2::element_text(
+        hjust = 0.5,
+        face = "bold",
+        size = title.size
+      ),
+      axis.title = ggplot2::element_text(
+        face = "bold",
+        size = axis.title.size
+      ),
+      axis.text = ggplot2::element_text(size = axis.tick.label.size),
+      legend.position = "right",
+      legend.text = ggplot2::element_text(
+        face = "bold",
+        size = legend.text.size
+      ),
+      legend.title = ggplot2::element_text(
+        face = "bold",
+        size = legend.text.size
+      )
+    )
+}
+
+
+```
+
+## Make Volcano Plots
+
+Positive log2FC indicates higher expression in tk. Each tab shows an interactive plot; hover over a point for its gene, log2FC, FDR, and expression direction.
+
+```{r}
+#| echo: false
+#| results: asis
+
+emit_knitr_output <- function(output) {
+  if (isTRUE(getOption("knitr.in.progress"))) {
+    rendered <- knitr::knit_print(
+      output,
+      options = knitr::opts_current$get()
+    )
+    knitr::knit_meta_add(attr(rendered, "knit_meta"))
+    cat("\n\n", rendered, "\n\n", sep = "")
+  } else {
+    print(output)
+  }
+  invisible(NULL)
+}
+
+volcano.settings <- parameters$de$common[
+  intersect(
+    names(parameters$de$common),
+    names(formals(improved_make_volcano_interactive))
+  )
+]
+volcano.results <- c(
+  list(Overall = lmer_overall),
+  setNames(
+    lapply(regions, function(r) {
+      lmer_by_region[lmer_by_region$region == r, , drop = FALSE]
+    }),
+    regions
+  )
+)
+volcano.plots <- list()
+
+cat("\n\n::: {.panel-tabset}\n\n")
+for (comparison in names(volcano.results)) {
+  padj.column <- if (comparison == "Overall") "FDR" else "FDR_within_region"
+  comparison.title <- if (comparison == "Overall") "Overall" else tools::toTitleCase(comparison)
+  cat("### ", comparison.title, "\n\n", sep = "")
+  cat(
+    "Genes are classified using ", padj.column, " < ",
+    volcano.settings$padj.limit, " and |log2FC| > ",
+    volcano.settings$fc.limit, ".\n\n", sep = ""
+  )
+  volcano.plot <- do.call(
+    improved_make_volcano_interactive,
+    c(
+      list(
+        lmm.results = volcano.results[[comparison]],
+        title = paste(comparison.title, "tk vs wt"),
+        legend.title = "Expression in tk",
+        padj.column = padj.column
+      ),
+      volcano.settings
+    )
+  )
+  interactive.plot <- plotly::ggplotly(volcano.plot, tooltip = "text")
+  interactive.plot <- plotly::layout(
+    interactive.plot,
+    legend = list(
+      x = 1.02, y = 1, xanchor = "left", yanchor = "top",
+      font = list(size = 9)
+    ),
+    margin = list(r = 150)
+  )
+  volcano.plots[[comparison]] <- interactive.plot
+  emit_knitr_output(interactive.plot)
+}
+cat("\n\n:::\n\n")
+```
+
+## Export GSEA Preranked list
+
+`gsea.inputs` contains the function arguments for `Overall` and each region, using log2 Q3-normalized counts and tk as the condition versus wt as the reference. The loop below stores each ranked gene list in `gsea.preranked.lists` (named `Overall` and by region). When `export.gsea.input` is true, each list is written as a CSV to `output/gsea/manual_workflow/`; existing files are replaced only when `overwrite.results` is true.
+
+```{r}
+
+gsea_preranked_list <- function(contrast.field, 
+                                contrast.levels, 
+                                annotation, 
+                                log.counts){
+  
+  # Gather the signal to noise ratio for GSEA ranking
+  # Default method for ranking genes from GSEA manual:
+  # https://www.gsea-msigdb.org/gsea/doc/GSEAUserGuideTEXT.htm#_Metrics_for_Ranking
+  
+  # Contrast level A is the "condition" (positive when calculating fold change)
+  contrast.A.annotation <- annotation %>% 
+    filter(!!sym(contrast.field) == contrast.levels[1])
+  
+  contrast.A.sampleIDs <- rownames(contrast.A.annotation)
+  
+  contrast.A.counts <- as.data.frame(log.counts) %>% 
+    dplyr::select(all_of(contrast.A.sampleIDs))
+  
+  contrast.A.counts$gene <- rownames(contrast.A.counts)
+  
+  # Contrast level B is the "reference" (negative when calculating fold change)
+  
+  contrast.B.annotation <- annotation %>% 
+    filter(!!sym(contrast.field) == contrast.levels[2])
+  
+  contrast.B.sampleIDs <- rownames(contrast.B.annotation)
+  
+  contrast.B.counts <- as.data.frame(log.counts) %>% 
+    dplyr::select(all_of(contrast.B.sampleIDs))
+  
+  contrast.B.counts$gene <- rownames(contrast.B.counts)
+  
+  # Add a column to each contrast level for the mean and standard deviation.
+  # Select only the sample columns so mean.A/mean.B are not included in the SD.
+  contrast.A.counts <- contrast.A.counts %>% 
+    mutate(mean.A = rowMeans(across(all_of(contrast.A.sampleIDs))),
+           stdev.A = apply(across(all_of(contrast.A.sampleIDs)), 1, sd))
+  
+  contrast.B.counts <- contrast.B.counts %>% 
+    mutate(mean.B = rowMeans(across(all_of(contrast.B.sampleIDs))),
+           stdev.B = apply(across(all_of(contrast.B.sampleIDs)), 1, sd))
+  
+  GSEA.preanked.df <- merge(contrast.A.counts, contrast.B.counts, by = "gene")
+  
+  GSEA.preanked.df <- GSEA.preanked.df %>% 
+    mutate(signal2noise = (mean.A - mean.B)/(stdev.A + stdev.B)) %>% 
+    arrange(desc(signal2noise)) %>% 
+    dplyr::select(c(gene, mean.A, mean.B, stdev.A, stdev.B, signal2noise))
+  
+  return(GSEA.preanked.df)
+  
+}
+
+gsea.inputs <- c(
+  list(
+    Overall = list(
+      contrast.field = "class",
+      contrast.levels = c("tk", "wt"),
+      annotation = meta,
+      log.counts = log_q3
+    )
+  ),
+  setNames(
+    lapply(regions, function(r) {
+      region.annotation <- meta[meta$region == r, , drop = FALSE]
+      list(
+        contrast.field = "class",
+        contrast.levels = c("tk", "wt"),
+        annotation = region.annotation,
+        log.counts = log_q3[, rownames(region.annotation), drop = FALSE]
+      )
+    }),
+    regions
+  )
+)
+
+gsea.output.folder <- file.path(parameters$paths$gsea.folder, "manual_workflow")
+export.gsea <- isTRUE(parameters$de$common$export.gsea.input)
+overwrite.gsea <- isTRUE(parameters$de$common$overwrite.results)
+if (export.gsea) {
+  dir.create(gsea.output.folder, recursive = TRUE, showWarnings = FALSE)
+}
+
+gsea.preranked.lists <- list()
+for (comparison in names(gsea.inputs)) {
+  gsea.preranked.lists[[comparison]] <- do.call(
+    gsea_preranked_list,
+    gsea.inputs[[comparison]]
+  )
+  
+  if (export.gsea) {
+    gsea.csv.file <- file.path(
+      gsea.output.folder,
+      paste0("tk_vs_wt_", make.names(comparison), "_gsea_preranked_input.csv")
+    )
+    if (overwrite.gsea || !file.exists(gsea.csv.file)) {
+      write.csv(
+        gsea.preranked.lists[[comparison]],
+        file = gsea.csv.file,
+        row.names = FALSE
+      )
+    }
+  }
+}
+
+```
