@@ -1,0 +1,761 @@
+---
+title: "CPTR-12 Mouse Brain DSP - Gene Set Enrichment Analysis"
+format: html
+editor: visual
+
+params:
+  dsp.analysis.folder: "/Users/cauleyes/CPTR/DSP_Analysis/"
+  # Preranked tk vs wt lists created by DE_analysis_CPTR12.qmd
+  input.folder: "/Users/cauleyes/CPTR/CPTR-12_Wang/ON_NBF/output/gsea/manual_workflow/"
+  results.folder: "/Users/cauleyes/CPTR/CPTR-12_Wang/ON_NBF/output/gsea/manual_workflow/results/"
+  q3.object: "/Users/cauleyes/CPTR/CPTR-12_Wang/ON_NBF/output/qc/CPTR12_wang_ON_NBF_q3normalized_object.RDS"
+  # Brain.GMT v2 mouse gene sets (mouse gene symbols), downloaded from
+  # https://github.com/hagenaue/Brain_GMT
+  brain.gmt: "/Users/cauleyes/CPTR/CPTR-12_Wang/ON_NBF/resources/BrainGMTv2_MouseOrthologs.gmt.txt"
+  export: true
+---
+
+```{r Load Libraries}
+library(clusterProfiler)
+library(enrichplot)
+library(ggplot2)
+library(org.Mm.eg.db)
+library(GeomxTools)
+library(DOSE)
+library(gt)
+library(RColorBrewer)
+library(dplyr)
+library(stringr)
+library(msigdbr)
+library(forcats)
+library(readxl)
+library(pheatmap)
+
+```
+
+# Load the inputs
+
+```{r Load Inputs}
+
+# Mouse annotation: gene symbols map to Entrez IDs with org.Mm.eg.db,
+# Hallmark gene sets come from the MSigDB mouse collection (MH), and
+# Brain.GMT gene sets are read from params$brain.gmt
+organism.db <- "org.Mm.eg.db"
+
+select.pathways <- NULL
+
+# Q3-normalized counts and sample annotation, used for the pathway heatmaps
+q3.object <- readRDS(params$q3.object)
+q3.counts <- q3.object@assayData$q_norm
+annotation.df <- pData(q3.object)[colnames(q3.counts), , drop = FALSE]
+regions <- unique(as.character(annotation.df$region))
+
+# Preranked lists (tk vs wt): Overall and one per region
+input.files <- list.files(params$input.folder,
+                          pattern = "_gsea_preranked_input\\.csv$")
+if (length(input.files) == 0) {
+  stop("No preranked GSEA input files found in ", params$input.folder)
+}
+contrast.names <- sub("^tk_vs_wt_(.*)_gsea_preranked_input\\.csv$", "\\1",
+                      input.files)
+input.list <- setNames(
+  lapply(file.path(params$input.folder, input.files), read.csv),
+  contrast.names
+)
+input.list <- input.list[order(match(names(input.list), c("Overall", regions)))]
+
+if (params$export) {
+  for (folder in c("", "bubble_plots", "pathway_heatmaps")) {
+    dir.create(file.path(params$results.folder, folder),
+               recursive = TRUE, showWarnings = FALSE)
+  }
+}
+
+
+```
+
+## Set up the GSEA functions
+
+```{r Set up functions}
+
+# Map gene symbols to Entrez IDs. Official symbols are used first; unmapped
+# symbols fall back to an alias only when it maps to one unused Entrez ID.
+map_symbols_to_entrez <- function(symbols, org.db) {
+  
+  symbols <- unique(symbols)
+  entrez <- suppressMessages(AnnotationDbi::mapIds(
+    org.db, keys = symbols, keytype = "SYMBOL",
+    column = "ENTREZID", multiVals = "first"
+  ))
+  entrez <- setNames(unname(entrez), symbols)
+  
+  valid.aliases <- intersect(symbols[is.na(entrez)],
+                             AnnotationDbi::keys(org.db, keytype = "ALIAS"))
+  if (length(valid.aliases) > 0) {
+    alias.ids <- suppressMessages(AnnotationDbi::mapIds(
+      org.db, keys = valid.aliases, keytype = "ALIAS",
+      column = "ENTREZID", multiVals = "list"
+    ))
+    alias.entrez <- unlist(alias.ids[lengths(alias.ids) == 1])
+    shared.ids <- alias.entrez[duplicated(alias.entrez)]
+    alias.entrez <- alias.entrez[!alias.entrez %in% c(entrez, shared.ids)]
+    entrez[names(alias.entrez)] <- alias.entrez
+  }
+  
+  return(entrez)
+}
+
+# Create the ranked GSEA input (signal2noise named by Entrez ID)
+make_entrez_gene_list <- function(preranked.df, entrez.ids) {
+  
+  ranks <- data.frame(
+    entrez = unname(entrez.ids[preranked.df$gene]),
+    signal2noise = preranked.df$signal2noise
+  )
+  ranks <- ranks[!is.na(ranks$entrez) & is.finite(ranks$signal2noise), ]
+  
+  # Keep the strongest signal when multiple input genes share an Entrez ID
+  ranks <- ranks[order(-abs(ranks$signal2noise)), ]
+  ranks <- ranks[!duplicated(ranks$entrez), ]
+  
+  gene.list <- setNames(ranks$signal2noise, ranks$entrez)
+  return(sort(gene.list, decreasing = TRUE))
+}
+
+# Add enriched gene counts and the core genes as symbols to GSEA results
+add_core_gene_columns <- function(results, entrez.to.symbol) {
+  
+  # No enriched pathways: clusterProfiler returns a 0-row result without
+  # core_enrichment, so add empty columns for downstream code
+  if (nrow(results) == 0) {
+    results$core_enrichment <- character(0)
+    results$Count <- integer(0)
+    results$GeneRatio <- numeric(0)
+    results$GeneRatio_text <- character(0)
+    results$core_genes <- character(0)
+    return(results)
+  }
+  
+  core.ids <- strsplit(results$core_enrichment, "/", fixed = TRUE)
+  results$Count <- lengths(core.ids)
+  results$GeneRatio <- results$Count / results$setSize
+  results$GeneRatio_text <- paste0(results$Count, "/", results$setSize)
+  results$core_genes <- vapply(
+    core.ids,
+    function(ids) paste(entrez.to.symbol[ids], collapse = ", "),
+    character(1)
+  )
+  
+  return(results)
+}
+
+# Create a formatted table of GSEA results
+create.table <- function(results, title, subtitle, select.pathways = NULL){
+  
+  # Remove any unwanted pathways
+  if(!is.null(select.pathways)){
+    results <- results %>% filter(Description %in% select.pathways)
+  }
+  
+  # Set the max domain for colors
+  if(max(results$enrichmentScore) > 1){
+    max.domain <- max(results$enrichmentScore)
+  } else { 
+    max.domain <- 1
+  }
+  
+  # Set the min domain for colors
+  if(min(results$enrichmentScore) < -1){
+    min.domain <- min(results$enrichmentScore)
+  } else { 
+    min.domain <- -1
+  }
+  
+  results.final <- results %>% 
+    select(c(Description, enrichmentScore, p.adjust, core_genes)) 
+  
+  # Create the table using gt package
+  table <- gt(results.final) %>% 
+    tab_header(title = title, 
+               subtitle = subtitle) %>% 
+    cols_label(
+      Description = "Pathway", 
+      enrichmentScore = "Enrichment Score",
+      p.adjust = "Adjusted P-Value", 
+      core_genes = "Core Genes") %>% 
+    fmt_number(columns = c(enrichmentScore)) %>% 
+    fmt_scientific(columns = c(p.adjust), 
+                   decimals = 2) %>% 
+    data_color(columns = enrichmentScore, 
+               method = "numeric", 
+               palette = "RdBu", 
+               domain = c(min.domain, 0, max.domain), 
+               alpha = 0.75, 
+               reverse = TRUE
+               ) %>% 
+    tab_style(
+      style = cell_text(stretch = "extra-condensed", 
+                        whitespace = "normal", 
+                        align = "left"),
+      locations = cells_body(
+        columns = core_genes
+        )
+      ) %>% 
+    tab_style(
+      style = cell_text(align = "center", 
+                        style = "oblique"), 
+      locations = cells_column_labels(
+        columns = colnames(results.final)
+      )
+    )
+  
+}
+
+```
+
+### Heatmap
+
+```{r}
+
+make_heatmap <- function(normalized.counts.df, 
+                         anno.df, 
+                         annotation.column, 
+                         annotation.row = NULL, 
+                         anno.colors, 
+                         cluster.rows = TRUE, 
+                         cluster.columns = FALSE, 
+                         main.title, 
+                         row.gaps = NULL, 
+                         column.gaps = NULL, 
+                         show.rownames = FALSE, 
+                         show.colnames = FALSE, 
+                         font.size.row = 4){
+  
+  
+  counts <- normalized.counts.df
+  
+  # Convert the counts to log
+  log.counts <-  counts %>%
+    mutate(across(where(is.numeric), log2))
+  
+  # First arrange the annotation by the annotation groups
+  anno.df <- anno.df[do.call(order, unname(as.list(anno.df))), , drop = FALSE]
+    
+  # Next match the counts file to the row order of the annotation
+  log.counts <- log.counts[, rownames(anno.df), drop = FALSE]
+  
+  heatmap.plot <- pheatmap(log.counts, 
+                           #main = main.title, 
+                           show_rownames = TRUE, 
+                           scale = "row",   
+                           show_colnames = FALSE,
+                           border_color = NA, 
+                           cluster_rows = cluster.rows, 
+                           cluster_cols = cluster.columns, 
+                           clustering_method = "average", 
+                           clustering_distance_rows = "correlation", 
+                           clustering_distance_cols = "correlation", 
+                           color = colorRampPalette(c("blue", "white", "red"))(120), 
+                           #annotation_row = annotation.row, 
+                           annotation_col = anno.df,  
+                           #annotation_colors = anno.colors, 
+                           #gaps_row = row.gaps, 
+                           #gaps_col = column.gaps, 
+                           fontsize_row = font.size.row)
+  
+  
+  
+  return(heatmap.plot)
+  
+}
+```
+
+### Bubble Plot
+
+```{r}
+
+gsea_bubble_plot <- function(gsea.results.df,
+                             pathway.col = "pathway",
+                             NES.col = "NES",
+                             padj.col = "p.adjust",
+                             top.n.pathways = 10,
+                             padj.cutoff = 0.05,
+                             wrap.width = 20, 
+                             axis.text.size = 10, 
+                             legend.text.size = 12, 
+                             title.size = 14, 
+                             plot.title = "Significant GSEA Pathways", 
+                             plot.subtitle = NULL) {
+  
+  # Standardize column access
+  df <- gsea.results.df %>%
+    rename(
+      pathway = all_of(pathway.col),
+      NES = all_of(NES.col),
+      p.adjust = all_of(padj.col)
+    )
+  
+  # Filter + transform
+  df <- df %>%
+    filter(!is.na(NES), !is.na(p.adjust)) %>%
+    filter(p.adjust < padj.cutoff) %>%
+    mutate(log10padj = -log10(p.adjust), 
+           pathway = toupper(gsub("_", " ", pathway))) %>% 
+    mutate(pathway = gsub("HALLMARK ", "", pathway))
+  
+  # No significant pathways to plot
+  if (nrow(df) == 0) {
+    return(NULL)
+  }
+  
+  # Split into up/down
+  top_up <- df %>%
+    filter(NES > 0) %>%
+    arrange(p.adjust) %>%
+    slice_head(n = top.n.pathways)
+  
+  top_down <- df %>%
+    filter(NES < 0) %>%
+    arrange(p.adjust) %>%
+    slice_head(n = top.n.pathways)
+  
+  plot_df <- bind_rows(top_up, top_down)
+  
+  # Optional wrapping
+  if (!is.null(wrap.width)) {
+    plot_df <- plot_df %>%
+      mutate(pathway = str_wrap(pathway, width = wrap.width))
+  }
+  
+  # Order pathways
+  plot_df <- plot_df %>%
+    mutate(pathway = fct_reorder(pathway, NES))
+  
+  # For compressing -1 to 1 on x axis
+  signed_square <- scales::trans_new(
+    name = "signed_square",
+    transform = function(x) sign(x) * abs(x)^2,
+    inverse = function(x) sign(x) * sqrt(abs(x)))
+  
+  # Find the X axis limits
+  max_abs_nes <- max(abs(plot_df$NES), na.rm = TRUE)
+  x_limits <- c(-max_abs_nes, max_abs_nes)
+  
+  padj_limits <- range(plot_df$p.adjust, na.rm = TRUE)
+  
+  #padj_breaks <- c(
+  #  min(plot_df$p.adjust, na.rm = TRUE),
+  #  median(plot_df$p.adjust, na.rm = TRUE),
+  #  max(plot_df$p.adjust, na.rm = TRUE)
+  #)
+  
+  padj_breaks <- c(
+    min(plot_df$p.adjust, na.rm = TRUE),
+    max(plot_df$p.adjust, na.rm = TRUE)
+  )
+  
+  # Plot
+  bubble.plot <- ggplot(plot_df, aes(x = NES, y = pathway)) +
+    geom_point(aes(size = GeneRatio, color = p.adjust), alpha = 0.8) + 
+    scale_size_continuous(range = c(6, 12)) + # bubble size 
+    scale_x_continuous(trans = signed_square, 
+                       limits = x_limits,
+                       breaks = pretty(x_limits, n = 7)) + 
+    geom_vline(xintercept = 0, linetype = "dashed", color = "gray50") + 
+    scale_color_viridis_c(
+      limits = padj_limits,
+      breaks = padj_breaks,
+      labels = scales::label_scientific(),
+      direction = 1,
+      guide = guide_colorbar(reverse = TRUE)) + 
+    labs(
+      x = "Normalized Enrichment Score (NES)",
+      y = NULL,
+      size = "Gene Ratio",
+      color = "Adjusted p-value",
+      title = plot.title, 
+      subtitle = plot.subtitle
+    ) +
+    theme_bw() +
+    theme(
+      axis.text.y = element_text(size = axis.text.size, 
+                                 face = "bold"), 
+      axis.text.x = element_text(size = axis.text.size, 
+                                 face = "bold"), 
+      legend.text = element_text(size = legend.text.size, 
+                                 face = "bold"), 
+      legend.title = element_text(
+        size = legend.text.size,
+        face = "bold",
+        margin = margin(b = 10)
+      ),
+      title = element_text(size = title.size, 
+                           face = "bold"), 
+      plot.subtitle = element_text(size = title.size - 2, 
+                                   face = "plain"), 
+      panel.grid.major.y = element_line(color = "gray95", linewidth = 0.3),
+      panel.grid.minor.y = element_blank()
+    )
+  
+  return(bubble.plot)
+}
+```
+
+### Run GSEA
+
+GSEA is run on three gene set collections: GO terms, MSigDB mouse Hallmark pathways, and [Brain.GMT](https://github.com/hagenaue/Brain_GMT) (v2, mouse orthologs). Brain.GMT is a curated set of brain-specific gene sets, including cell type markers, brain region markers, and differentially expressed genes from published brain transcriptomic studies. Its mouse gene symbols are mapped to Entrez IDs so all three collections use the same ranked lists. Brain.GMT is run with a gene set size range of 10-1000, as in the Brain.GMT example usage.
+
+A positive NES means the gene set is enriched among genes higher in tk; a negative NES means it is enriched among genes lower in tk.
+
+```{r}
+
+# Map all ranked gene symbols to Entrez IDs once (all lists share the genes)
+all.genes <- unique(unlist(lapply(input.list, `[[`, "gene")))
+entrez.ids <- map_symbols_to_entrez(all.genes, org.Mm.eg.db)
+cat(sum(is.na(entrez.ids)), "of", length(entrez.ids),
+    "genes could not be mapped to Entrez IDs and are excluded from GSEA.\n")
+
+mapped.ids <- entrez.ids[!is.na(entrez.ids)]
+entrez.to.symbol <- setNames(names(mapped.ids), mapped.ids)
+entrez.to.symbol <- entrez.to.symbol[!duplicated(names(entrez.to.symbol))]
+
+# Set up Hallmark pathways from the MSigDB mouse database (MH collection).
+# MSigDB builds MH by converting the human Hallmark sets to mouse genes.
+# Requires msigdbr >= 10 (db_species argument).
+if (!"db_species" %in% names(formals(msigdbr::msigdbr))) {
+  stop("The mouse Hallmark (MH) collection requires msigdbr >= 10; installed version is ",
+       packageVersion("msigdbr"), ".")
+}
+msig.hallmark <- msigdbr(db_species = "MM", species = "Mus musculus", collection = "MH")
+
+term2gene <- dplyr::distinct(data.frame(
+  gs_name = msig.hallmark$gs_name,
+  entrez_gene = as.character(msig.hallmark$ncbi_gene)
+))
+
+# Set up Brain.GMT gene sets. The file is read line by line instead of with
+# read.gmt() because 16 set names appear twice with different genes, and
+# read.gmt()/GSEA() would merge them. Duplicate names get a "_2" suffix.
+brain.gmt.lines <- strsplit(readLines(params$brain.gmt, warn = FALSE), "\t")
+brain.gmt.names <- gsub('^"|"$', "", vapply(brain.gmt.lines, `[`, character(1), 1))
+brain.gmt.names <- make.unique(brain.gmt.names, sep = "_")
+brain.gmt <- dplyr::distinct(data.frame(
+  term = rep(brain.gmt.names, lengths(brain.gmt.lines) - 2),
+  symbol = unlist(lapply(brain.gmt.lines, `[`, -(1:2)))
+))
+# Lines end in many tabs, which become empty genes
+brain.gmt <- brain.gmt[!is.na(brain.gmt$symbol) & brain.gmt$symbol != "", ]
+
+# Brain.GMT uses mouse gene symbols; map them to Entrez IDs to match the ranks
+brain.gmt.symbols <- unique(brain.gmt$symbol)
+brain.entrez.ids <- map_symbols_to_entrez(brain.gmt.symbols, org.Mm.eg.db)
+cat(sum(is.na(brain.entrez.ids)), "of", length(brain.entrez.ids),
+    "Brain.GMT gene symbols could not be mapped to Entrez IDs and are excluded.\n")
+
+term2gene.brain <- dplyr::distinct(data.frame(
+  gs_name = brain.gmt$term,
+  entrez_gene = unname(brain.entrez.ids[brain.gmt$symbol])
+))
+term2gene.brain <- term2gene.brain[!is.na(term2gene.brain$entrez_gene), ]
+
+
+# Lists to store results
+gsea.go.results.list <- list()
+gsea.h.results.list <- list()
+gsea.brain.results.list <- list()
+
+# Run GSEA on GO and Hallmark pathways for all contrasts
+for(contrast in names(input.list)){
+  
+  gsea.input.mapped <- make_entrez_gene_list(input.list[[contrast]], entrez.ids)
+  
+  # gseGO(ont = "ALL") fails with "row names contain missing values" when an
+  # enriched GO ID is missing from GO.db's ontology map. Instead, run each
+  # ontology without a cutoff, then apply BH across all three as ont = "ALL" does
+  gse.go.results <- dplyr::bind_rows(lapply(c("BP", "MF", "CC"), function(ont) {
+    gse.go <- gseGO(geneList = gsea.input.mapped, 
+                    ont = ont, 
+                    OrgDb = organism.db, 
+                    keyType = "ENTREZID", 
+                    exponent = 1, 
+                    minGSSize = 15, 
+                    maxGSSize = 500, 
+                    pvalueCutoff = 1, 
+                    verbose = TRUE, 
+                    pAdjustMethod = "BH", 
+                    eps = 0, 
+                    seed = TRUE
+                    )
+    if (nrow(gse.go@result) == 0) return(NULL)
+    data.frame(ONTOLOGY = ont, gse.go@result, check.names = FALSE)
+  }))
+  
+  # qvalue was computed within each ontology, so drop it
+  if (nrow(gse.go.results) > 0) {
+    gse.go.results <- gse.go.results %>% 
+      mutate(p.adjust = p.adjust(pvalue, method = "BH")) %>% 
+      filter(pvalue <= 0.05, p.adjust <= 0.05) %>% 
+      arrange(pvalue) %>% 
+      select(-any_of("qvalue"))
+    rownames(gse.go.results) <- gse.go.results$ID
+  } else {
+    gse.go.results <- data.frame(ONTOLOGY = character(), ID = character(), 
+                                 Description = character(), setSize = integer(), 
+                                 enrichmentScore = numeric(), NES = numeric(), 
+                                 pvalue = numeric(), p.adjust = numeric())
+  }
+  
+  gsea.go.results.list[[contrast]] <- add_core_gene_columns(gse.go.results, 
+                                                            entrez.to.symbol)
+  
+  gsea.h <- GSEA(geneList = gsea.input.mapped,
+                         TERM2GENE = term2gene,
+                         pvalueCutoff = 0.05, 
+                         eps = 0, 
+                         seed = TRUE)
+  
+  gsea.h.results.list[[contrast]] <- add_core_gene_columns(gsea.h@result, 
+                                                           entrez.to.symbol)
+  
+  # Set size range matches the Brain.GMT example usage (10-1000 genes)
+  gsea.brain <- GSEA(geneList = gsea.input.mapped,
+                     TERM2GENE = term2gene.brain,
+                     minGSSize = 10, 
+                     maxGSSize = 1000, 
+                     pvalueCutoff = 0.05, 
+                     eps = 0, 
+                     seed = TRUE)
+  
+  gsea.brain.results.list[[contrast]] <- add_core_gene_columns(gsea.brain@result, 
+                                                               entrez.to.symbol)
+  
+  if(params$export){
+    
+    write.csv(file = file.path(params$results.folder, 
+                               paste0("tk_vs_wt_", contrast, "_gsea_go_results.csv")), 
+              gsea.go.results.list[[contrast]], 
+              row.names = FALSE)
+    
+    write.csv(file = file.path(params$results.folder, 
+                               paste0("tk_vs_wt_", contrast, "_gsea_hallmark_results.csv")), 
+              gsea.h.results.list[[contrast]], 
+              row.names = FALSE)
+    
+    write.csv(file = file.path(params$results.folder, 
+                               paste0("tk_vs_wt_", contrast, "_gsea_braingmt_results.csv")), 
+              gsea.brain.results.list[[contrast]], 
+              row.names = FALSE)
+    
+  }
+  
+}
+
+```
+
+### Create the Bubble Plots
+
+```{r}
+
+# Lists for storing bubble plots
+go.bubble.plots.list <- list()
+h.bubble.plots.list <- list()
+braingmt.bubble.plots.list <- list()
+
+# Create the Bubble Plots
+for(contrast in names(input.list)){
+  
+  contrast.label <- ifelse(contrast == "Overall", 
+                           "tk vs wt: Overall (all regions)", 
+                           paste0("tk vs wt: ", contrast))
+  
+  # For Go Terms
+  gsea.go.results.df <- gsea.go.results.list[[contrast]]
+  
+  gsea.go.bubble.plot <- gsea_bubble_plot(gsea.results.df = gsea.go.results.df,
+                             pathway.col = "Description",
+                             NES.col = "NES",
+                             padj.col = "p.adjust",
+                             top.n.pathways = 5,
+                             padj.cutoff = 0.05,
+                             wrap.width = 24, 
+                             axis.text.size = 8, 
+                             legend.text.size = 8, 
+                             plot.title = contrast.label, 
+                             plot.subtitle = "Significant GO Terms")
+  
+  go.bubble.plots.list[[contrast]] <- gsea.go.bubble.plot
+  
+  
+  # For Hallmark Pathways
+  gsea.h.results.df <- gsea.h.results.list[[contrast]]
+  
+  gsea.h.bubble.plot <- gsea_bubble_plot(gsea.results.df = gsea.h.results.df,
+                             pathway.col = "Description",
+                             NES.col = "NES",
+                             padj.col = "p.adjust",
+                             top.n.pathways = 5,
+                             padj.cutoff = 0.05,
+                             wrap.width = 24, 
+                             axis.text.size = 8, 
+                             legend.text.size = 8, 
+                             plot.title = contrast.label, 
+                             plot.subtitle = "Significant Hallmark Pathways")
+  
+  h.bubble.plots.list[[contrast]] <- gsea.h.bubble.plot
+  
+  
+  # For Brain.GMT gene sets (longer names, so wrap wider)
+  gsea.brain.results.df <- gsea.brain.results.list[[contrast]]
+  
+  gsea.brain.bubble.plot <- gsea_bubble_plot(gsea.results.df = gsea.brain.results.df,
+                             pathway.col = "Description",
+                             NES.col = "NES",
+                             padj.col = "p.adjust",
+                             top.n.pathways = 5,
+                             padj.cutoff = 0.05,
+                             wrap.width = 40, 
+                             axis.text.size = 8, 
+                             legend.text.size = 8, 
+                             plot.title = contrast.label, 
+                             plot.subtitle = "Significant Brain.GMT Gene Sets")
+  
+  braingmt.bubble.plots.list[[contrast]] <- gsea.brain.bubble.plot
+  
+  
+  export <- params$export
+  if(export){
+    
+    plot.height <- 6
+    plot.width <- 10
+    
+    bubble.plots <- list(go = gsea.go.bubble.plot, hallmark = gsea.h.bubble.plot, 
+                         braingmt = gsea.brain.bubble.plot)
+    for (collection in names(bubble.plots)) {
+      if (is.null(bubble.plots[[collection]])) {
+        next
+      }
+      ggsave(filename = file.path(params$results.folder, 
+                                  "bubble_plots", 
+                                  paste0("tk_vs_wt_", contrast, "_", 
+                                         collection, "_bubble_plot.png")), 
+             bubble.plots[[collection]], 
+             height = plot.height, 
+             width = plot.width)
+    }
+  
+  }
+}
+
+```
+
+```{r Display Bubble Plots}
+#| echo: false
+#| results: asis
+#| fig-width: 10
+#| fig-height: 6
+
+cat("::: {.panel-tabset}\n\n")
+for (contrast in names(input.list)) {
+  cat("#### ", contrast, "\n\n", sep = "")
+  bubble.plots <- list("GO" = go.bubble.plots.list[[contrast]], 
+                       "Hallmark" = h.bubble.plots.list[[contrast]], 
+                       "Brain.GMT" = braingmt.bubble.plots.list[[contrast]])
+  for (collection in names(bubble.plots)) {
+    cat("##### ", collection, "\n\n", sep = "")
+    if (is.null(bubble.plots[[collection]])) {
+      cat("No significant ", collection, " pathways (adjusted p-value < 0.05).\n\n", sep = "")
+    } else {
+      print(bubble.plots[[collection]])
+      cat("\n\n")
+    }
+  }
+}
+cat(":::\n\n")
+```
+
+### Create Heatmaps for Pathways of Interest
+
+Each heatmap shows row-scaled log2 Q3-normalized counts of a pathway's core enrichment genes. Overall heatmaps include all AOIs; regional heatmaps include only that region's AOIs.
+
+```{r}
+
+# Pathways of interest: GO Description, Hallmark name, or Brain.GMT gene set
+# name, for example c("HALLMARK_INFLAMMATORY_RESPONSE", "synapse organization",
+# "Astrocyte_All_Cahoy_JNeuro_2008")
+heatmap.pathways <- character(0)
+
+# Comparisons to make heatmaps for
+heatmap.comparisons <- c("Overall", regions)
+
+heatmap.plots.list <- list()
+
+# A heatmap will be created for each pathway listed in each comparison
+for(comparison in intersect(heatmap.comparisons, names(input.list))){
+  
+  comparison.results <- dplyr::bind_rows(
+    gsea.go.results.list[[comparison]][, c("Description", "core_genes")], 
+    gsea.h.results.list[[comparison]][, c("Description", "core_genes")], 
+    gsea.brain.results.list[[comparison]][, c("Description", "core_genes")]
+  )
+  
+  # AOIs and annotation fields for this comparison
+  if (comparison == "Overall") {
+    comparison.AOIs <- rownames(annotation.df)
+    comparison.fields <- c("class", "region")
+  } else {
+    comparison.AOIs <- rownames(annotation.df)[annotation.df$region == comparison]
+    comparison.fields <- c("class")
+  }
+  
+  annotation.heatmap <- annotation.df[comparison.AOIs, comparison.fields, drop = FALSE]
+  
+  for(pathway in heatmap.pathways){
+    
+    pathway.results <- comparison.results[comparison.results$Description == pathway, ]
+    
+    if (nrow(pathway.results) == 0) {
+      message(pathway, " is not significantly enriched for ", comparison, "; skipping.")
+      next
+    }
+    
+    gene.vector <- unique(trimws(unlist(strsplit(pathway.results$core_genes, ","))))
+    gene.vector <- intersect(gene.vector, rownames(q3.counts))
+    
+    # Row scaling and correlation clustering need variable genes
+    counts.heatmap <- as.data.frame(q3.counts[gene.vector, comparison.AOIs, drop = FALSE])
+    counts.heatmap <- counts.heatmap[apply(log2(counts.heatmap), 1, sd) > 0, , drop = FALSE]
+    
+    if (nrow(counts.heatmap) < 2) {
+      message(pathway, " has fewer than two variable core genes for ", comparison, "; skipping.")
+      next
+    }
+    
+    # Make the plot
+    pathway.heatmap <- make_heatmap(normalized.counts.df = counts.heatmap, 
+                                    anno.df = annotation.heatmap, 
+                                    cluster.rows = TRUE, 
+                                    cluster.columns = TRUE, 
+                                    main.title = paste(pathway, comparison), 
+                                    font.size.row = 6)
+    
+    heatmap.plots.list[[comparison]][[pathway]] <- pathway.heatmap
+    
+    if(params$export){
+      
+      ggsave(pathway.heatmap$gtable, 
+             file = file.path(params$results.folder, 
+                              "pathway_heatmaps", 
+                              paste0("tk_vs_wt_", comparison, "_", 
+                                     gsub("[^A-Za-z0-9]+", "_", pathway), 
+                                     "_heatmap.png")), 
+             bg = "white", 
+             height = 10, 
+             width = 8)
+      
+    }
+    
+  }
+  
+}
+
+```
